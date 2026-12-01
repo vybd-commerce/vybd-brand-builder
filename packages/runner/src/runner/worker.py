@@ -24,10 +24,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from brain import BrandBrain
 from brain.providers import LLMProvider, LLMResult
-from runner.budget import BudgetedLLM, BudgetExceeded, BudgetTracker
+from runner.budget import BudgetedLLM, BudgetedSearch, BudgetExceeded, BudgetTracker
 from runner.context import Phase, PhaseOutput, RunContext
 from runner.pipeline import REPORT_PHASE, default_pipeline
-from runner.search import Search
+from runner.search import CachedSearch, Search, is_valid_http_url
 from server.models import Brand, Run, RunEvent, now
 
 log = logging.getLogger("runner.worker")
@@ -119,7 +119,16 @@ class Worker:
 
         completed: list[str] = list(ckpt.get("completed_phases", []))
         outputs = {k: PhaseOutput.model_validate(v) for k, v in ckpt.get("outputs", {}).items()}
+        search_cache: dict[str, list[dict[str, Any]]] = dict(ckpt.get("search_cache") or {})
         current: dict[str, str | None] = {"phase": None}
+
+        def _checkpoint_payload() -> dict[str, Any]:
+            return {
+                **ckpt,
+                "completed_phases": completed,
+                "outputs": {k: v.model_dump(mode="json") for k, v in outputs.items()},
+                "search_cache": search_cache,
+            }
 
         def on_llm(spent: dict, result: LLMResult | None, label: str) -> None:
             self._update(run_id, spent=spent)
@@ -129,11 +138,37 @@ class Worker:
                             tokens=result.input_tokens + result.output_tokens,
                             cost_usd=result.cost_usd, model=result.model)
 
-        tracker = BudgetTracker(budget, spent0, on_change=on_llm)
+        def on_search(spent: dict, info: dict[str, Any]) -> None:
+            self._update(run_id, spent=spent)
+            self._event(
+                run_id, "search", str(info.get("query", "")),
+                phase=current["phase"],
+                cost_usd=float(info.get("cost_usd", 0.0)),
+                provider=info.get("provider"),
+                results=info.get("results", 0),
+                cached=bool(info.get("cached", False)),
+            )
+
+        tracker = BudgetTracker(budget, spent0, on_change=on_llm, on_search=on_search)
+        if isinstance(self.search, CachedSearch):
+            # Hydrate any checkpointed entries into the provided cache store.
+            for k, v in search_cache.items():
+                self.search.store.setdefault(k, v)
+            search_cache = self.search.store
+            cached_search = self.search
+        else:
+            cache_dir = os.environ.get("SEARCH_CACHE_DIR", "").strip() or None
+            ttl = float(os.environ.get("SEARCH_CACHE_TTL_SECONDS", "86400"))
+            cached_search = CachedSearch(
+                self.search, store=search_cache, cache_dir=cache_dir, ttl_seconds=ttl
+            )
+
         ctx = RunContext(
             run_id=str(run_id), brand_id=str(brand.id), brand_name=brand.name,
             frozen=ckpt.get("frozen", {}), brain=self.brain,
-            llm=BudgetedLLM(self.llm, tracker), search=self.search, outputs=outputs,
+            llm=BudgetedLLM(self.llm, tracker),
+            search=BudgetedSearch(cached_search, tracker),
+            outputs=outputs,
             log=lambda kind, message, **data: self._event(run_id, kind, message,
                                                           phase=current["phase"], **data),
             spent=lambda: tracker.spent, stopped_by=tracker.stopped_by,
@@ -162,15 +197,13 @@ class Worker:
                     out = phase.run(ctx)
                 except BudgetExceeded as e:
                     ctx.stopped_by = e.limit
+                    self._update(run_id, spent=tracker.spent, checkpoint=_checkpoint_payload())
                     self._event(run_id, "budget_stop", str(e), phase=phase.name,
                                 limit=e.limit, spent=tracker.spent)
                     continue
                 outputs[phase.name] = out
                 completed.append(phase.name)
-                self._update(run_id, spent=tracker.spent, checkpoint={
-                    **ckpt, "completed_phases": completed,
-                    "outputs": {k: v.model_dump(mode="json") for k, v in outputs.items()},
-                })
+                self._update(run_id, spent=tracker.spent, checkpoint=_checkpoint_payload())
                 self._event(run_id, "phase_end", f"{phase.name} done", phase=phase.name,
                             proposals=len(out.proposals))
             self._finish(run_id, ctx, outputs, tracker)
@@ -179,7 +212,8 @@ class Worker:
             self._event(run_id, "error", f"{type(e).__name__}: {e}", phase=current["phase"],
                         traceback=traceback.format_exc()[-4000:])
             self._update(run_id, status="failed", error=f"{type(e).__name__}: {e}"[:2000],
-                         finished_at=now(), lease_expires_at=None, spent=tracker.spent)
+                         finished_at=now(), lease_expires_at=None, spent=tracker.spent,
+                         checkpoint=_checkpoint_payload())
         finally:
             stop.set()
 
@@ -195,10 +229,19 @@ class Worker:
         }
         created = 0
         for p in report.proposals:
+            if not is_valid_http_url(p.source_url):
+                continue
             if " ".join(p.text.lower().split()) in existing:
                 continue
+            rationale = p.rationale.strip()
+            if p.source_url not in rationale:
+                rationale = (
+                    f"{rationale} (Source: {p.source_url})"
+                    if rationale
+                    else f"Source: {p.source_url}"
+                )
             self.brain.propose(ctx.brand_id, p.text, section=p.section, kind=p.kind,
-                               rationale=p.rationale, origin="run", origin_ref=ctx.run_id)
+                               rationale=rationale, origin="run", origin_ref=ctx.run_id)
             created += 1
         spent = tracker.spent
         if ctx.stopped_by:

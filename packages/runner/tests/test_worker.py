@@ -123,6 +123,7 @@ def test_full_pipeline_completes_with_report_and_proposals(session_factory, brai
 
     proposals = brain.list_proposals(str(run.brand_id))
     assert proposals and all(p.origin == "run" and p.origin_ref == str(rid) for p in proposals)
+    assert all("https://" in p.rationale for p in proposals)
     # runs never write claims directly
     assert all(c.authority == "user" for c in brain.store.claims(str(run.brand_id)))
 
