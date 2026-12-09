@@ -185,3 +185,61 @@ def test_internal_tick_requires_cron_secret(svc_client) -> None:
 @pytest.mark.db
 def test_internal_tick_disabled_without_secret(client) -> None:
     assert client.post("/internal/tick", headers={"Authorization": "Bearer "}).status_code == 401
+
+
+@pytest.mark.db
+def test_brand_owner_handoff_preserves_brief_and_switches_access(svc_client, actor) -> None:
+    brand_id = actor["brand_id"]
+    brief_path = f"/v1/brands/{brand_id}/brief"
+    response = svc_client.put(
+        f"{brief_path}/fields", headers=actor["headers"],
+        json={"fields": FULL, "source": "mcp"},
+    )
+    assert response.status_code == 200, response.text
+
+    response = svc_client.post(f"/v1/brands/{brand_id}/runs", headers=actor["headers"])
+    assert response.status_code == 201, response.text
+    run_id = response.json()["data"]["run"]["id"]
+
+    response = svc_client.post(
+        "/v1/service/users", json={"email": f"next-{uuid.uuid4().hex}@example.com"},
+        headers=svc_headers(),
+    )
+    assert response.status_code == 200, response.text
+    next_owner = response.json()["data"]["user"]["id"]
+    path = f"/v1/service/brands/{brand_id}/owner"
+    body = {
+        "transfer_id": str(uuid.uuid4()),
+        "previous_transfer_id": None,
+        "expected_owner_id": actor["user_id"],
+        "new_owner_id": next_owner,
+    }
+
+    assert svc_client.put(path, json=body).status_code == 401
+    stale = {**body, "expected_owner_id": str(uuid.uuid4())}
+    assert svc_client.put(path, json=stale, headers=svc_headers()).status_code == 409
+    missing = {**body, "new_owner_id": str(uuid.uuid4())}
+    assert svc_client.put(path, json=missing, headers=svc_headers()).status_code == 404
+
+    for _ in range(2):
+        response = svc_client.put(path, json=body, headers=svc_headers())
+        assert response.status_code == 200, response.text
+        assert response.json()["data"] == {"owner_id": next_owner}
+
+    assert svc_client.get(brief_path, headers=actor["headers"]).status_code == 404
+    result = svc_client.get(f"{brief_path}?format=fields", headers=svc_headers(next_owner))
+    assert result.status_code == 200, result.text
+    assert result.json()["data"] == {"version": 1, "fields": FULL}
+    assert svc_client.get(f"/v1/runs/{run_id}", headers=actor["headers"]).status_code == 404
+    result = svc_client.get(f"/v1/runs/{run_id}", headers=svc_headers(next_owner))
+    assert result.status_code == 200, result.text
+    assert result.json()["data"]["run"]["id"] == run_id
+
+    reverse = {
+        "transfer_id": str(uuid.uuid4()),
+        "previous_transfer_id": body["transfer_id"],
+        "expected_owner_id": next_owner,
+        "new_owner_id": actor["user_id"],
+    }
+    assert svc_client.put(path, json=reverse, headers=svc_headers()).status_code == 200
+    assert svc_client.put(path, json=body, headers=svc_headers()).status_code == 409

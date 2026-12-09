@@ -65,6 +65,7 @@ class ApiToken(Base):
 class Brand(Base):
     __tablename__ = "brands"
     id: Mapped[uuid.UUID] = _pk()  # str(id) is the brain's brand_id
+    owner_transfer_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
     name: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = _created()
